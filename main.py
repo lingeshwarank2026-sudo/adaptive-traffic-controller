@@ -15,10 +15,15 @@ from typing import Optional
 import cv2
 import numpy as np
 from ultralytics import YOLO
-from emergency_detector import EmergencyBeaconDetector, EmergencyReport
+from emergency_detector import EmergencyBeaconDetector, EmergencyReport, build_beacon_rois
 
 VEHICLE_CLASS_NAMES = {"car", "motorcycle", "bus", "truck"}
 VEHICLE_COCO_IDS = {2, 3, 5, 7}  # COCO: car, motorcycle, bus, truck
+DEFAULT_EMERGENCY_MODEL = "emergency_lightbar.pt"
+EMERGENCY_CONF = 0.25
+EMERGENCY_HOLD_SECONDS = 0.75  # keep lightbar ROIs through brief detector misses
+LIGHTBAR_WORDS = ("lightbar", "light_bar", "light bar", "beacon", "siren", "light")
+EMERGENCY_VEHICLE_WORDS = ("emergency", "ambulance", "police", "fire")
 
 
 @dataclass
@@ -163,6 +168,68 @@ class FairDemandScheduler:
         return max(0.0, self.phase_duration - (now - self.phase_started))
 
 
+def resolve_emergency_model(arg: Optional[str]) -> Optional[str]:
+    """Return the emergency model path to load, or None to use YOLO-vehicle roofs only."""
+    if arg is None:
+        for base in (Path(__file__).resolve().parent, Path.cwd()):
+            candidate = base / DEFAULT_EMERGENCY_MODEL
+            if candidate.exists():
+                return str(candidate)
+        return None
+    if arg.strip().lower() in ("", "none", "off"):
+        return None
+    return arg
+
+
+def emergency_class_kinds(names: dict) -> dict[int, str]:
+    """Map emergency-model class ids to 'lightbar' (use box) or 'vehicle' (use roof strip)."""
+    kinds: dict[int, str] = {}
+    for cls_id, name in names.items():
+        lowered = str(name).lower()
+        if any(word in lowered for word in LIGHTBAR_WORDS):
+            kinds[int(cls_id)] = "lightbar"
+        elif any(word in lowered for word in EMERGENCY_VEHICLE_WORDS):
+            kinds[int(cls_id)] = "vehicle"
+        else:
+            kinds[int(cls_id)] = "vehicle"
+            print(f"Emergency model class '{name}' not recognised; treating it as an emergency vehicle (roof strip).")
+    return kinds
+
+
+def boxes_from_result(result, wanted=None) -> list[tuple[float, float, float, float]]:
+    """xyxy boxes from an Ultralytics result, optionally filtered by class id."""
+    if result is None or result.boxes is None:
+        return []
+    out = []
+    for box in result.boxes:
+        if wanted is not None and int(box.cls[0].item()) not in wanted:
+            continue
+        out.append(tuple(float(v) for v in box.xyxy[0].tolist()))
+    return out
+
+
+class BeaconRoiTracker:
+    """Chooses which image regions one road's beacon detector should scan.
+
+    Lightbar / emergency-vehicle detections from the custom model win and are
+    held for a short time through detector misses. When the custom model has
+    found nothing recently (low recall, or no model at all), the roof strips
+    of the YOLOv8n vehicle boxes are scanned instead.
+    """
+    def __init__(self, hold_seconds: float = EMERGENCY_HOLD_SECONDS) -> None:
+        self.hold_seconds = hold_seconds
+        self._custom: list = []
+        self._seen = -1e9
+
+    def update(self, video_time: float, vehicle_boxes, lightbar_boxes=(), emergency_boxes=()) -> list:
+        if lightbar_boxes or emergency_boxes:
+            self._custom = build_beacon_rois(lightbar_boxes, emergency_boxes, use_vehicle_fallback=False)
+            self._seen = video_time
+        if video_time - self._seen <= self.hold_seconds:
+            return list(self._custom)
+        return build_beacon_rois(vehicle_boxes=vehicle_boxes)
+
+
 def resize_to_fit(frame: np.ndarray, width: int, height: int) -> np.ndarray:
     h, w = frame.shape[:2]
     if h <= 0 or w <= 0:
@@ -219,6 +286,10 @@ def main() -> None:
     parser.add_argument("--infer-every", type=int, default=2,
                         help="Run YOLO once per N decoded frames per road (default 2)")
     parser.add_argument("--conf", type=float, default=0.30)
+    parser.add_argument("--emergency-model", default=None,
+                        help=f"Optional lightbar/emergency-vehicle YOLO weights (default {DEFAULT_EMERGENCY_MODEL} "
+                             "if the file exists; 'none' disables). Without it, roof strips of the vehicle "
+                             "detections are scanned for the beacon.")
     args = parser.parse_args()
 
     videos = args.videos or [str(Path(__file__).resolve().parent / f"road{i}.mp4") for i in (1, 2, 3, 4)]
@@ -228,6 +299,15 @@ def main() -> None:
                      + "\nPass four paths explicitly, e.g. --videos a.mp4 b.mp4 c.mp4 d.mp4")
 
     model = YOLO(args.model)
+    emergency_path = resolve_emergency_model(args.emergency_model)
+    if args.emergency_model not in (None, "") and emergency_path is not None and not Path(emergency_path).exists():
+        parser.error(f"emergency model not found: {emergency_path}")
+    emergency_model = YOLO(emergency_path) if emergency_path else None
+    emergency_kinds = emergency_class_kinds(emergency_model.names) if emergency_model is not None else {}
+    if emergency_model is not None:
+        print(f"Emergency model: {emergency_path} classes={dict(emergency_model.names)}")
+    else:
+        print("Emergency model: none; scanning roof strips of detected vehicles for the beacon.")
     roads: list[RoadState] = []
     for i, video in enumerate(videos):
         path = Path(video)
@@ -246,6 +326,8 @@ def main() -> None:
     cell_w, cell_h = args.display_width // 2, args.display_height // 2
     frame_index = [0] * 4
     last_results = [None] * 4
+    beacon_rois: list[list] = [[] for _ in range(4)]
+    roi_trackers = [BeaconRoiTracker() for _ in range(4)]
     last_detection_wall = [0.0] * 4
     wall_start = time.monotonic()
     next_frame_due = [wall_start] * 4
@@ -275,7 +357,22 @@ def main() -> None:
                             # Demand combines the current count with a modest persistence term.
                             road.demand = float(road.count)
                             last_detection_wall[i] = now
-                        road.emergency = detectors[i].update(frame, frame_index[i] / road.fps)
+                            # Candidate beacon regions: lightbar boxes, roof strips of emergency
+                            # vehicles, and (fallback, when the emergency model finds nothing)
+                            # roof strips of the YOLOv8n vehicle boxes.
+                            lightbars, emergency_vehicles = [], []
+                            if emergency_model is not None:
+                                em = emergency_model.predict(frame, verbose=False, conf=EMERGENCY_CONF)[0]
+                                lightbars = boxes_from_result(
+                                    em, {c for c, k in emergency_kinds.items() if k == "lightbar"})
+                                emergency_vehicles = boxes_from_result(
+                                    em, {c for c, k in emergency_kinds.items() if k == "vehicle"})
+                            beacon_rois[i] = roi_trackers[i].update(
+                                frame_index[i] / road.fps,
+                                boxes_from_result(result, VEHICLE_COCO_IDS),
+                                lightbars, emergency_vehicles)
+                        road.emergency = detectors[i].update(frame, frame_index[i] / road.fps,
+                                                             rois=beacon_rois[i])
 
             demands = [r.demand for r in roads]
             emergency_flags = [bool(r.emergency and r.emergency.detected) for r in roads]
